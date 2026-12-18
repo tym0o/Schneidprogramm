@@ -233,24 +233,40 @@ function buildAtempoFilter(speed){
   parts.push('atempo='+rem.toFixed(4));
   return parts.join(',');
 }
-async function ensureFFmpeg(onProgress){
-  if(ff&&ffUtil)return;
+async function toSameOriginBlobURL(url, mime) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Download fehlgeschlagen: ' + url);
+  const buf = await res.arrayBuffer();
+  return URL.createObjectURL(new Blob([buf], { type: mime }));
+}
+
+async function ensureFFmpeg(onProgress) {
+  if (ff && ffUtil) return;
   onProgress('FFmpeg laden…');
-  const [{FFmpeg},{fetchFile}]=await Promise.all([
+
+  const [{ FFmpeg }, { fetchFile }] = await Promise.all([
     import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js'),
     import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js')
   ]);
-  const inst=new FFmpeg();
-  inst.on('progress',({progress})=>{
-    if(!ffCancel)onProgress('Export ('+Math.max(0,Math.min(99,Math.round(progress*100)))+' %)');
+
+  const inst = new FFmpeg();
+  inst.on('progress', ({ progress }) => {
+    if (!ffCancel) onProgress('Export (' + Math.max(0, Math.min(99, Math.round(progress * 100))) + ' %)');
   });
-  const base='https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
-  await inst.load({
-    coreURL:base+'/ffmpeg-core.js',
-    wasmURL:base+'/ffmpeg-core.wasm',
-    workerURL:base+'/ffmpeg-core.worker.js'
-  });
-  ff=inst; ffUtil=fetchFile;
+
+  const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
+  const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
+
+  const [classWorkerURL, coreURL, wasmURL, workerURL] = await Promise.all([
+    toSameOriginBlobURL(`${ffBase}/worker.js`, 'text/javascript'),
+    toSameOriginBlobURL(`${coreBase}/ffmpeg-core.js`, 'text/javascript'),
+    toSameOriginBlobURL(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm'),
+    toSameOriginBlobURL(`${coreBase}/ffmpeg-core.worker.js`, 'text/javascript')
+  ]);
+
+  await inst.load({ classWorkerURL, coreURL, wasmURL, workerURL });
+  ff = inst;
+  ffUtil = fetchFile;
 }
 async function ffmpegExport(){
   if(!window.crossOriginIsolated)throw new Error('Cross-Origin-Isolation fehlt (COI Service Worker prüfen)');
