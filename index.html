@@ -251,20 +251,19 @@ async function ensureFFmpeg(onProgress) {
   const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
   const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
 
-  // Hilfsfunktion, um externe Skripte über den Service Worker abzurufen und als lokale Blob-URL bereitzustellen
-  async function loadBlob(url) {
+  // Hilfsfunktion, um Skripte/Wasm lokal als Blob-URL zu bündeln (umgeht CORS-Fehler)
+  async function loadBlob(url, type) {
     const res = await fetch(url);
     if (!res.ok) throw new Error('Fehler beim Laden von: ' + url);
     const blob = await res.blob();
-    return URL.createObjectURL(blob);
+    return URL.createObjectURL(new Blob([blob], { type: type || 'text/javascript' }));
   }
 
-  const [classWorkerURL, coreURL, wasmURL, workerURL] = await Promise.all([
-    loadBlob(`${ffBase}/worker.js`),
-    loadBlob(`${coreBase}/ffmpeg-core.js`),
-    loadBlob(`${coreBase}/ffmpeg-core.wasm`),
-    loadBlob(`${coreBase}/ffmpeg-core.worker.js`)
-  ]);
+  // Alle Kern-Dateien über Blob-URLs laden, damit der Worker lokal läuft
+  const classWorkerURL = await loadBlob(`${ffBase}/worker.js`);
+  const coreURL = await loadBlob(`${coreBase}/ffmpeg-core.js`);
+  const wasmURL = await loadBlob(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm');
+  const workerURL = await loadBlob(`${coreBase}/ffmpeg-core.worker.js`);
 
   await inst.load({ classWorkerURL, coreURL, wasmURL, workerURL });
   ff = inst;
