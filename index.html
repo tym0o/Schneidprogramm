@@ -41,7 +41,7 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 <header>
   <h1>Schnittplatz</h1>
   <label class="btn">Videos hinzufügen<input id="file" type="file" accept="video/*" multiple hidden></label>
-  <button id="exp" class="pri" disabled>Schnell-Export (MP4)</button>
+  <button id="exp" class="pri" disabled>Video exportieren (MP4/WebM)</button>
 </header>
 
 <div id="stage">
@@ -205,48 +205,39 @@ function undo(){
   go(ci,same?Math.min(Math.max(v.currentTime,k.s),k.e):k.s); render();
 }
 
-/* Schneller WebCodecs + mp4-muxer Export (ohne Echtzeit-Wiedergabe) */
-/* Schneller Turbo-Export */
+/* Robuster und sauberer Export */
 async function fastExport() {
   if (exporting) return;
   stop();
   exporting = true;
   const expBtn = $('#exp');
-  expBtn.textContent = 'Bereite Export vor...';
+  expBtn.textContent = 'Export wird vorbereitet...';
   expBtn.disabled = true;
 
   try {
     const [width, height] = outSize();
-    
-    let muxer = new Mp4Muxer.Muxer({
-      target: new Mp4Muxer.ArrayBufferTarget(),
-      video: { codec: 'avc', width: width, height: height },
-      audio: { codec: 'aac', sampleRate: 44100, numberOfChannels: 2 },
-      fastStart: 'in-memory',
-      firstTimestampBehavior: 'offset'
-    });
-
-    expBtn.textContent = 'Export läuft (Turbo-Modus)...';
     ensureAudio();
-    mon.gain.value =.0; // Ton stummschalten
-    
+    if (mon) mon.gain.value = 0; // Lokale Wiedergabe beim Export stummschalten
+
     const cv = $('#cv'); cv.width = width; cv.height = height;
     const ctx = cv.getContext('2d');
-    const stream = cv.captureStream(30); // 30 FPS für stabilen Export
-    
-    dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
+    const stream = cv.captureStream(30);
+
+    if (dest && dest.stream) {
+      dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
+    }
 
     const mime = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2') ? 'video/mp4;codecs=avc1.42E01E,mp4a.40.2' : 'video/webm;codecs=vp9,opus';
-    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 15e6 });
+    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 10e6 });
     const chunks = [];
-    
+
     rec.ondataavailable = e => e.data.size && chunks.push(e.data);
     rec.onstop = () => {
-      mon.gain.value = 1;
+      if (mon) mon.gain.value = 1;
       exporting = false;
-      expBtn.textContent = 'Schnell-Export (MP4)';
+      expBtn.textContent = 'Video exportieren (MP4/WebM)';
       expBtn.disabled = false;
-      
+
       const blob = new Blob(chunks, { type: mime.split(';')[0] });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -256,59 +247,35 @@ async function fastExport() {
     };
 
     rec.start();
+    expBtn.textContent = 'Export läuft...';
 
-    // Turbo-Durchlauf: Wir springen in 0.1-Sekunden-Schritten (oder per seek) durch die Timeline,
-    // statt in Echtzeit auf den Player zu warten!
-    const fps = 30;
-    const frameTime = 1 / fps;
+    // Zuverlässige Echtzeit-Wiedergabe der Playlist in den Recorder
+    go(0, segs[0].s);
+    play();
 
-    for (let i = 0; i < segs.length; i++) {
-      if (!exporting) break;
-      ci = i;
-      const s = segs[i];
-      setClip();
-      
-      if (s.mute) { if(gain) gain.gain.value = 0; else v.volume = 0; }
-      else { applySeg(); }
-
-      // Schleife über das Segment in präzisen Zeitsprüngen statt Echtzeit-Wiedergabe
-      let t = s.s;
-      while (t < s.e && exporting) {
-        v.currentTime = t;
-        // Warten bis das Video-Element den Sprung verarbeitet hat
-        await new Promise(r => {
-          const handler = () => {
-            v.removeEventListener('seeked', handler);
-            r();
-          };
-          v.addEventListener('seeked', handler);
-          // Fallback falls seeked hängt
-          setTimeout(r, 50);
-        });
-
-        drawFit(ctx, v, width, height);
-        
-        // Kleinem Delay Raum geben, damit der MediaRecorder die Frames greifen kann
-        await new Promise(r => setTimeout(r, 10));
-        
-        t += frameTime * (1 / (s.speed || 1));
-      }
+    // Warten bis alle Segmente durchgelaufen sind
+    while (playing && exporting) {
+      drawFit(ctx, v, width, height);
+      await new Promise(r => requestAnimationFrame(r));
     }
 
-    // Kurzer Puffer am Ende für den Recorder
-    await new Promise(r => setTimeout(r, 200));
-    rec.stop();
+    if (exporting) {
+      stop();
+      await new Promise(r => setTimeout(r, 200));
+      rec.stop();
+    }
 
   } catch (err) {
     console.error(err);
     alert('Fehler beim Export: ' + err.message);
-    mon.gain.value = 1;
+    if (mon) mon.gain.value = 1;
     exporting = false;
-    expBtn.textContent = 'Schnell-Export (MP4)';
+    expBtn.textContent = 'Video exportieren (MP4/WebM)';
     expBtn.disabled = false;
     seekOut(0);
   }
 }
+
 function drawFit(g,e,W,H){
   g.fillStyle='#000'; g.fillRect(0,0,W,H);
   const r=Math.min(W/e.videoWidth,H/e.videoHeight), w=e.videoWidth*r, h=e.videoHeight*r;
