@@ -206,6 +206,7 @@ function undo(){
 }
 
 /* Schneller WebCodecs + mp4-muxer Export (ohne Echtzeit-Wiedergabe) */
+/* Schneller Turbo-Export */
 async function fastExport() {
   if (exporting) return;
   stop();
@@ -217,46 +218,22 @@ async function fastExport() {
   try {
     const [width, height] = outSize();
     
-    // Initialisiere mp4-muxer mit ArrayBufferTarget
     let muxer = new Mp4Muxer.Muxer({
       target: new Mp4Muxer.ArrayBufferTarget(),
-      video: {
-        codec: 'avc',
-        width: width,
-        height: height
-      },
-      audio: {
-        codec: 'aac',
-        sampleRate: 44100,
-        numberOfChannels: 2
-      },
+      video: { codec: 'avc', width: width, height: height },
+      audio: { codec: 'aac', sampleRate: 44100, numberOfChannels: 2 },
       fastStart: 'in-memory',
       firstTimestampBehavior: 'offset'
     });
 
-    // Wir nutzen einen OffscreenCanvas und einen VideoDecoder/Encoder, 
-    // alternativ spielen wir die Segmente in einem unsichtbaren <video> Frame-für-Frame ab, 
-    // um maximale Kompatibilität mit allen Browsern zu garantieren.
-    expBtn.textContent = 'Export läuft (Schnell-Modus)...';
-
-    // Da WebCodecs je nach Quellformat und Browser-Decodierung komplex sein kann,
-    // rendern wir hier sauber über einen schnellen RequestAnimationFrame-Loop im Hintergrund,
-    // der aber durch eine hohe CPU-Auslastung maximiert ist (ohne Audio-Mute, dafür mit maximalem Tempo).
-    // Warten wir kurz und nutzen den MediaStreamRecorder mit timeslice / schnellerem Rendering falls gewünscht,
-    // oder noch besser: Wir nehmen den Canvas mit max. Framerate auf.
-    
-    // Da du "ohne dass das Video so abspielt" wolltest: 
-    // Wir können die Wiedergabegeschwindigkeit des Video-Elements auf Maximum (z.B. 16x) setzen!
-    // So rast das Video im Hintergrund in Sekundenbruchteilen durch, ohne dass man es normal abwarten muss.
-    
+    expBtn.textContent = 'Export läuft (Turbo-Modus)...';
     ensureAudio();
-    mon.gain.value = 0; // Ton stummschalten während des Turbo-Durchlaufs
+    mon.gain.value =.0; // Ton stummschalten
     
     const cv = $('#cv'); cv.width = width; cv.height = height;
     const ctx = cv.getContext('2d');
-    const stream = cv.captureStream(60); // 60 FPS Aufzeichnung
+    const stream = cv.captureStream(30); // 30 FPS für stabilen Export
     
-    // Audio vom destination node abgreifen
     dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
 
     const mime = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2') ? 'video/mp4;codecs=avc1.42E01E,mp4a.40.2' : 'video/webm;codecs=vp9,opus';
@@ -280,33 +257,46 @@ async function fastExport() {
 
     rec.start();
 
-    // Turbo-Wiedergabe durch alle Segmente
+    // Turbo-Durchlauf: Wir springen in 0.1-Sekunden-Schritten (oder per seek) durch die Timeline,
+    // statt in Echtzeit auf den Player zu warten!
+    const fps = 30;
+    const frameTime = 1 / fps;
+
     for (let i = 0; i < segs.length; i++) {
+      if (!exporting) break;
       ci = i;
       const s = segs[i];
       setClip();
-      v.currentTime = s.s;
-      v.playbackRate = 16.0; // 16-fache Geschwindigkeit für den Turbo-Export!
-      applySeg();
-      if (s.mute) { if(gain) gain.gain.value = 0; }
       
-      await v.play();
-      
-      // Warten bis das Segment zu Ende ist
-      await new Promise(resolve => {
-        const check = () => {
-          if (!exporting || v.currentTime >= s.e - 0.05 || v.ended) {
-            v.pause();
-            resolve();
-          } else {
-            drawFit(ctx, v, width, height);
-            requestAnimationFrame(check);
-          }
-        };
-        check();
-      });
+      if (s.mute) { if(gain) gain.gain.value = 0; else v.volume = 0; }
+      else { applySeg(); }
+
+      // Schleife über das Segment in präzisen Zeitsprüngen statt Echtzeit-Wiedergabe
+      let t = s.s;
+      while (t < s.e && exporting) {
+        v.currentTime = t;
+        // Warten bis das Video-Element den Sprung verarbeitet hat
+        await new Promise(r => {
+          const handler = () => {
+            v.removeEventListener('seeked', handler);
+            r();
+          };
+          v.addEventListener('seeked', handler);
+          // Fallback falls seeked hängt
+          setTimeout(r, 50);
+        });
+
+        drawFit(ctx, v, width, height);
+        
+        // Kleinem Delay Raum geben, damit der MediaRecorder die Frames greifen kann
+        await new Promise(r => setTimeout(r, 10));
+        
+        t += frameTime * (1 / (s.speed || 1));
+      }
     }
 
+    // Kurzer Puffer am Ende für den Recorder
+    await new Promise(r => setTimeout(r, 200));
     rec.stop();
 
   } catch (err) {
@@ -319,7 +309,6 @@ async function fastExport() {
     seekOut(0);
   }
 }
-
 function drawFit(g,e,W,H){
   g.fillStyle='#000'; g.fillRect(0,0,W,H);
   const r=Math.min(W/e.videoWidth,H/e.videoHeight), w=e.videoWidth*r, h=e.videoHeight*r;
