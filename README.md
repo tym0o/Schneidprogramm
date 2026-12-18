@@ -1,2 +1,2 @@
-# Schneidprogramm
-https://tym0o.github.io/Schneidprogramm/
+# Schnittprogramm
+https://tym0o.github.io/Schnittprogramm/
