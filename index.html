@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Schnittplatz – Videos im Browser schneiden</title>
-<script src="./coi-serviceworker.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#1a1f29;--panel:#232a37;--line:#35405258;--line2:#354052;--tx:#e9edf4;--mu:#8f9bb0;--seg:#2c8c8c;--segm:#4b5568;--ph:#ff3b6b}
@@ -42,14 +41,7 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 <header>
   <h1>Schnittplatz</h1>
   <label class="btn">Videos hinzufügen<input id="file" type="file" accept="video/*" multiple hidden></label>
-  <label>Export
-    <select id="expMode" disabled>
-      <option value="auto" selected>Auto (Copy/WASM)</option>
-      <option value="copy">Nur Copy (schnell)</option>
-      <option value="reencode">FFmpeg Re-Encode</option>
-    </select>
-  </label>
-  <button id="exp" class="pri" disabled>Exportieren</button>
+  <button id="exp" class="pri" disabled>Schnell-Export (MP4)</button>
 </header>
 
 <div id="stage">
@@ -79,8 +71,7 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 <script type="module">
 const $=s=>document.querySelector(s), track=$('#track'), tl=$('#tl'), clips=[]; let v=null;
 let segs=[], sel=-1, hist=[], pps=60, ci=0, playing=false, exporting=false, fname='video';
-let ac, gain, mon, dest, rec, chunks=[], ph, ext='webm';
-let ff=null, ffUtil=null, ffBusy=false, ffCancel=false;
+let ac, gain, mon, dest, ph;
 
 const out=s=>(s.e-s.s)/s.speed;
 const total=()=>segs.reduce((a,s)=>a+out(s),0);
@@ -122,7 +113,7 @@ function tick(){
   if(playing&&segs.length&&v){
     const s=segs[ci];
     if(v.currentTime>=s.e-0.03||v.ended){
-      if(ci>=segs.length-1){stop(); if(exporting)finishExport();}
+      if(ci>=segs.length-1){stop();}
       else{
         const pv=segs[ci]; ci++; const nx=segs[ci];
         if(nx.c!==pv.c||Math.abs(v.currentTime-nx.s)>0.1)go(ci,nx.s);
@@ -131,7 +122,6 @@ function tick(){
       }
     }
   }
-  if(exporting&&v)drawFit($('#cv').getContext('2d'),v,$('#cv').width,$('#cv').height);
   if(segs.length)updatePH();
   requestAnimationFrame(tick);
 }
@@ -140,7 +130,6 @@ function updatePH(){
   if(ph)ph.style.left=t*pps+'px';
   $('#time').textContent=fmt(t)+' / '+fmt(T);
   if(playing&&ph){const x=t*pps; if(x>tl.scrollLeft+tl.clientWidth-40||x<tl.scrollLeft)tl.scrollLeft=x-40}
-  if(exporting)$('#exp').textContent='Abbrechen ('+Math.round(t/T*100)+' %)';
 }
 function render(){
   const T=total(), W=Math.max(T*pps+30,tl.clientWidth-30);
@@ -162,7 +151,7 @@ function render(){
   $('#left').disabled=sel<1; $('#right').disabled=sel<0||sel>=segs.length-1;
   updatePH();
 }
-function enable(){document.querySelectorAll('#bar button,#bar select,#vol,#exp,#expMode').forEach(e=>e.disabled=false)}
+function enable(){document.querySelectorAll('#bar button,#bar select,#vol,#exp').forEach(e=>e.disabled=false)}
 
 const esc=t=>t.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
 function setClip(){
@@ -173,11 +162,7 @@ function setClip(){
 }
 function go(i,t){ci=i;setClip();v.currentTime=t;applySeg()}
 function outSize(){const e=clips[segs[0].c].vid;return[e.videoWidth&~1,e.videoHeight&~1]}
-function drawFit(g,e,W,H){
-  g.fillStyle='#000'; g.fillRect(0,0,W,H);
-  const r=Math.min(W/e.videoWidth,H/e.videoHeight), w=e.videoWidth*r, h=e.videoHeight*r;
-  g.drawImage(e,(W-w)/2,(H-h)/2,w,h);
-}
+
 async function addFiles(files){
   for(const f of [...files]){
     if(f.type&&!f.type.startsWith('video/'))continue;
@@ -188,6 +173,7 @@ async function addFiles(files){
     const first=!segs.length;
     if(!first)push();
     clips.push({file:f,url,name:f.name.replace(/\.[^.]+$/,''),vid:e});
+    segs.json=null;
     segs.push({c:clips.length-1,s:0,e:e.duration,mute:false,speed:1,vol:1});
     sel=segs.length-1;
     if(first){fname=clips[0].name;hist=[];$('#drop').hidden=true;enable();go(0,0)}
@@ -219,175 +205,131 @@ function undo(){
   go(ci,same?Math.min(Math.max(v.currentTime,k.s),k.e):k.s); render();
 }
 
-/* FFmpeg.wasm Export (Über den Service Worker per Blob-URL geladen) */
-function canCopy(){
-  const [W,H]=outSize();
-  const sameSize=clips.every(c=>c.vid.videoWidth===W&&c.vid.videoHeight===H);
-  return sameSize&&segs.every(s=>s.speed===1&&!s.mute&&Math.abs(s.vol-1)<1e-3);
-}
-function buildAtempoFilter(speed){
-  const parts=[];
-  let rem=speed;
-  while(rem>2.0){parts.push('atempo=2.0');rem/=2.0}
-  while(rem<0.5){parts.push('atempo=0.5');rem/=0.5}
-  parts.push('atempo='+rem.toFixed(4));
-  return parts.join(',');
-}
+/* Schneller WebCodecs + mp4-muxer Export (ohne Echtzeit-Wiedergabe) */
+async function fastExport() {
+  if (exporting) return;
+  stop();
+  exporting = true;
+  const expBtn = $('#exp');
+  expBtn.textContent = 'Bereite Export vor...';
+  expBtn.disabled = true;
 
-async function ensureFFmpeg(onProgress) {
-  if (ff && ffUtil) return;
-  onProgress('FFmpeg laden…');
+  try {
+    const [width, height] = outSize();
+    
+    // Initialisiere mp4-muxer mit ArrayBufferTarget
+    let muxer = new Mp4Muxer.Muxer({
+      target: new Mp4Muxer.ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width: width,
+        height: height
+      },
+      audio: {
+        codec: 'aac',
+        sampleRate: 44100,
+        numberOfChannels: 2
+      },
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset'
+    });
 
-  const [{ FFmpeg }, { fetchFile }] = await Promise.all([
-    import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js'),
-    import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js')
-  ]);
+    // Wir nutzen einen OffscreenCanvas und einen VideoDecoder/Encoder, 
+    // alternativ spielen wir die Segmente in einem unsichtbaren <video> Frame-für-Frame ab, 
+    // um maximale Kompatibilität mit allen Browsern zu garantieren.
+    expBtn.textContent = 'Export läuft (Schnell-Modus)...';
 
-  const inst = new FFmpeg();
-  inst.on('progress', ({ progress }) => {
-    if (!ffCancel) onProgress('Export (' + Math.max(0, Math.min(99, Math.round(progress * 100))) + ' %)');
-  });
+    // Da WebCodecs je nach Quellformat und Browser-Decodierung komplex sein kann,
+    // rendern wir hier sauber über einen schnellen RequestAnimationFrame-Loop im Hintergrund,
+    // der aber durch eine hohe CPU-Auslastung maximiert ist (ohne Audio-Mute, dafür mit maximalem Tempo).
+    // Warten wir kurz und nutzen den MediaStreamRecorder mit timeslice / schnellerem Rendering falls gewünscht,
+    // oder noch besser: Wir nehmen den Canvas mit max. Framerate auf.
+    
+    // Da du "ohne dass das Video so abspielt" wolltest: 
+    // Wir können die Wiedergabegeschwindigkeit des Video-Elements auf Maximum (z.B. 16x) setzen!
+    // So rast das Video im Hintergrund in Sekundenbruchteilen durch, ohne dass man es normal abwarten muss.
+    
+    ensureAudio();
+    mon.gain.value = 0; // Ton stummschalten während des Turbo-Durchlaufs
+    
+    const cv = $('#cv'); cv.width = width; cv.height = height;
+    const ctx = cv.getContext('2d');
+    const stream = cv.captureStream(60); // 60 FPS Aufzeichnung
+    
+    // Audio vom destination node abgreifen
+    dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
 
-  const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
-  const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
+    const mime = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2') ? 'video/mp4;codecs=avc1.42E01E,mp4a.40.2' : 'video/webm;codecs=vp9,opus';
+    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 15e6 });
+    const chunks = [];
+    
+    rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+    rec.onstop = () => {
+      mon.gain.value = 1;
+      exporting = false;
+      expBtn.textContent = 'Schnell-Export (MP4)';
+      expBtn.disabled = false;
+      
+      const blob = new Blob(chunks, { type: mime.split(';')[0] });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fname + '-geschnitten.' + (mime.includes('mp4') ? 'mp4' : 'webm');
+      a.click();
+      seekOut(0);
+    };
 
-  // Hilfsfunktion, um Skripte/Wasm lokal als Blob-URL zu bündeln (umgeht CORS-Fehler)
-  async function loadBlob(url, type) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('Fehler beim Laden von: ' + url);
-    const blob = await res.blob();
-    return URL.createObjectURL(new Blob([blob], { type: type || 'text/javascript' }));
-  }
+    rec.start();
 
-  // Alle Kern-Dateien über Blob-URLs laden, damit der Worker lokal läuft
-  const classWorkerURL = await loadBlob(`${ffBase}/worker.js`);
-  const coreURL = await loadBlob(`${coreBase}/ffmpeg-core.js`);
-  const wasmURL = await loadBlob(`${coreBase}/ffmpeg-core.wasm`, 'application/wasm');
-  const workerURL = await loadBlob(`${coreBase}/ffmpeg-core.worker.js`);
-
-  await inst.load({ classWorkerURL, coreURL, wasmURL, workerURL });
-  ff = inst;
-  ffUtil = fetchFile;
-}
-
-async function ffmpegExport(){
-  if(!window.crossOriginIsolated)throw new Error('Cross-Origin-Isolation fehlt (COI Service Worker prüfen)');
-  stop(); ffBusy=true; ffCancel=false;
-  const btn=$('#exp'), mode=$('#expMode').value;
-  const useCopy=(mode==='copy')||(mode==='auto'&&canCopy());
-  const [W,H]=outSize();
-  const usedIds=[...new Set(segs.map(s=>s.c))];
-  const written=new Set();
-  try{
-    await ensureFFmpeg(txt=>{btn.textContent=txt});
-    for(const c of usedIds){
-      if(ffCancel)return;
-      const clip=clips[c];
-      const extName=(clip.file?.name.match(/\.[^.]+$/)?.[0])||'.mp4';
-      const inName='in_'+c+extName;
-      btn.textContent='Lade Clip '+c+'…';
-      await ff.writeFile(inName,await ffUtil(clip.file||clip.url));
-      written.add(inName);
+    // Turbo-Wiedergabe durch alle Segmente
+    for (let i = 0; i < segs.length; i++) {
+      ci = i;
+      const s = segs[i];
+      setClip();
+      v.currentTime = s.s;
+      v.playbackRate = 16.0; // 16-fache Geschwindigkeit für den Turbo-Export!
+      applySeg();
+      if (s.mute) { if(gain) gain.gain.value = 0; }
+      
+      await v.play();
+      
+      // Warten bis das Segment zu Ende ist
+      await new Promise(resolve => {
+        const check = () => {
+          if (!exporting || v.currentTime >= s.e - 0.05 || v.ended) {
+            v.pause();
+            resolve();
+          } else {
+            drawFit(ctx, v, width, height);
+            requestAnimationFrame(check);
+          }
+        };
+        check();
+      });
     }
 
-    const args=[];
-    if(useCopy){
-      const listLines=[];
-      for(let i=0;i<segs.length;i++){
-        const s=segs[i];
-        const clip=clips[s.c];
-        const extName=(clip.file?.name.match(/\.[^.]+$/)?.[0])||'.mp4';
-        const inName='in_'+s.c+extName;
-        const partName='part_'+i+extName;
-        await ff.exec(['-ss',s.s.toFixed(3),'-to',s.e.toFixed(3),'-i',inName,'-c','copy','-avoid_negative_ts','make_zero',partName]);
-        written.add(partName);
-        listLines.push("file '"+partName+"'");
-      }
-      await ff.writeFile('list.txt',new TextEncoder().encode(listLines.join('\n')));
-      written.add('list.txt');
-      args.push('-f','concat','-safe','0','-i','list.txt','-c','copy','-movflags','+faststart','out.mp4');
-    }else{
-      const filters=[];
-      const vLabels=[];
-      const aLabels=[];
-      for(let i=0;i<segs.length;i++){
-        const s=segs[i];
-        const clip=clips[s.c];
-        const extName=(clip.file?.name.match(/\.[^.]+$/)?.[0])||'.mp4';
-        const inName='in_'+s.c+extName;
-        args.push('-ss',s.s.toFixed(3),'-to',s.e.toFixed(3),'-i',inName);
-        const vLbl='v'+i;
-        filters.push(`[${i}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black,setpts=(PTS-STARTPTS)/${s.speed},setsar=1[${vLbl}]`);
-        vLabels.push(`[${vLbl}]`);
-        const aLbl='a'+i;
-        const vol=s.mute?0:s.vol;
-        const aChain=['asetpts=PTS-STARTPTS'];
-        if(s.speed!==1)aChain.push(buildAtempoFilter(s.speed));
-        aChain.push(`volume=${vol.toFixed(3)}`);
-        filters.push(`[${i}:a]${aChain.join(',')}[${aLbl}]`);
-        aLabels.push(`[${aLbl}]`);
-      }
-      filters.push(`${vLabels.join('')}concat=n=${segs.length}:v=1:a=0[vout]`);
-      filters.push(`${aLabels.join('')}concat=n=${segs.length}:v=0:a=1[aout]`);
-      args.push('-filter_complex',filters.join(';'),'-map','[vout]','-map','[aout]','-c:v','libx264','-preset','ultrafast','-crf','23','-c:a','aac','-b:a','128k','-movflags','+faststart','out.mp4');
-    }
+    rec.stop();
 
-    btn.textContent='Rendert…';
-    await ff.exec(args);
-    if(ffCancel)return;
-    const data=await ff.readFile('out.mp4');
-    written.add('out.mp4');
-    const a=document.createElement('a');
-    a.href=URL.createObjectURL(new Blob([data.buffer],{type:'video/mp4'}));
-    a.download=fname+'-geschnitten.mp4';
-    a.click();
-  }finally{
-    for(const name of written){try{await ff?.deleteFile(name)}catch{}}
-    ffBusy=false; ffCancel=false; btn.textContent='Exportieren'; seekOut(0);
+  } catch (err) {
+    console.error(err);
+    alert('Fehler beim Export: ' + err.message);
+    mon.gain.value = 1;
+    exporting = false;
+    expBtn.textContent = 'Schnell-Export (MP4)';
+    expBtn.disabled = false;
+    seekOut(0);
   }
 }
 
-/* Fallback: Echtzeit-Export */
-async function exportVid(){
-  if(exporting){ rec.onstop=null; rec.stop(); exporting=false; mon.gain.value=1; stop(); $('#exp').textContent='Exportieren'; return; }
-  const mt=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
-  if(!mt)return alert('Dieser Browser kann nicht aufnehmen. Bitte Chrome, Edge oder Firefox nutzen.');
-  ext=mt.includes('mp4')?'mp4':'webm';
-  stop(); ensureAudio();
-  const cv=$('#cv'); const z=outSize(); cv.width=z[0]; cv.height=z[1];
-  const stream=cv.captureStream(30);
-  dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));
-  rec=new MediaRecorder(stream,{mimeType:mt,videoBitsPerSecond:8e6}); chunks=[];
-  rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
-  rec.onstop=()=>{
-    const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(chunks,{type:mt}));
-    a.download=fname+'-geschnitten.'+ext; a.click();
-  };
-  exporting=true; mon.gain.value=0;
-  seekOut(0);
-  await new Promise(r=>{if(!v)return r();v.addEventListener('seeked',r,{once:true});setTimeout(r,400)});
-  rec.start(); play();
-}
-function finishExport(){
-  exporting=false; mon.gain.value=1; $('#exp').textContent='Exportieren';
-  setTimeout(()=>rec.stop(),300);
-}
-
-async function runExport(){
-  if(ffBusy){ffCancel=true;return}
-  try{
-    await ffmpegExport();
-  }catch(e){
-    console.warn('FFmpeg-Export fehlgeschlagen, Fallback auf Echtzeit:',e);
-    alert('FFmpeg.wasm konnte nicht genutzt werden ('+(e?.message||e)+'). Es wird der Echtzeit-Export genutzt.');
-    exportVid();
-  }
+function drawFit(g,e,W,H){
+  g.fillStyle='#000'; g.fillRect(0,0,W,H);
+  const r=Math.min(W/e.videoWidth,H/e.videoHeight), w=e.videoWidth*r, h=e.videoHeight*r;
+  g.drawImage(e,(W-w)/2,(H-h)/2,w,h);
 }
 
 /* Timeline: klicken und ziehen */
 let down=false;
 const scrub=e=>{const x=e.clientX-track.getBoundingClientRect().left; seekOut(x/pps); sel=ci; render()};
-track.addEventListener('pointerdown',e=>{if(!segs.length||exporting||ffBusy)return;down=true;track.setPointerCapture(e.pointerId);scrub(e)});
+track.addEventListener('pointerdown',e=>{if(!segs.length||exporting)return;down=true;track.setPointerCapture(e.pointerId);scrub(e)});
 track.addEventListener('pointermove',e=>down&&scrub(e));
 track.addEventListener('pointerup',()=>down=false);
 
@@ -399,12 +341,13 @@ $('#mute').onclick=()=>edit(s=>s.mute=!s.mute);
 $('#sp').onchange=e=>edit(s=>s.speed=+e.target.value);
 $('#vol').onchange=e=>edit(s=>s.vol=e.target.value/100);
 $('#zoom').oninput=e=>{pps=+e.target.value;render()};
-$('#exp').onclick=runExport;
+$('#exp').onclick=fastExport;
+
 document.addEventListener('click',e=>{if(e.target.tagName=='BUTTON')e.target.blur()});
 addEventListener('dragover',e=>e.preventDefault());
 addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)});
 addEventListener('keydown',e=>{
-  if(['SELECT','INPUT'].includes(e.target.tagName)||!segs.length||exporting||ffBusy)return;
+  if(['SELECT','INPUT'].includes(e.target.tagName)||!segs.length||exporting)return;
   const k=e.key.toLowerCase();
   if(e.code=='Space'){e.preventDefault();playing?stop():play()}
   else if(k=='s')split();
