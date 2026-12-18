@@ -4,9 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Schnittplatz – Videos im Browser schneiden</title>
+<script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#1a1f29;--panel:#232a37;--line:#35405258;--line2:#354052;--tx:#e9edf4;--mu:#8f9bb0;--seg:#2c8c8c;--segm:#4b5568;--ph:#ff3b6b}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.4 "Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
 header{display:flex;gap:10px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
@@ -27,7 +29,7 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 #tl{overflow-x:auto;background:var(--panel);border-top:1px solid var(--line2);height:132px;flex:none}
 #track{position:relative;height:112px;margin:8px 14px;cursor:pointer;touch-action:none}
 .tk{position:absolute;top:0;font:11px sans-serif;color:var(--mu);border-left:1px solid var(--line2);padding-left:4px;height:100%;font-style:normal;pointer-events:none}
-.seg{position:absolute;top:26px;height:76px;border-radius:6px;background:var(--seg);border:2px solid transparent;padding:5px 7px;font-size:12px;white-space:nowrap;overflow:hidden}
+.seg{position:absolute;top:26px;height:76px;border-radius:6px;background:var(--c,var(--seg));border:2px solid transparent;padding:5px 7px;font-size:12px;white-space:nowrap;overflow:hidden}
 .seg.mute{background:repeating-linear-gradient(135deg,#4b5568,#4b5568 8px,#3f485a 8px,#3f485a 16px)}
 .seg.sel{border-color:#fff}
 #ph{position:absolute;top:0;bottom:0;width:2px;background:var(--ph);pointer-events:none;z-index:2}
@@ -38,19 +40,20 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 <body>
 <header>
   <h1>Schnittplatz</h1>
-  <label class="btn">Video öffnen<input id="file" type="file" accept="video/*" hidden></label>
+  <label class="btn">Videos hinzufügen<input id="file" type="file" accept="video/*" multiple hidden></label>
   <button id="exp" class="pri" disabled>Exportieren</button>
 </header>
 
 <div id="stage">
-  <video id="v" playsinline></video>
-  <div id="drop"><b>Video hierher ziehen</b>oder oben auf „Video öffnen“ klicken. Alles bleibt lokal im Browser.</div>
+  <div id="drop"><b>Videos hierher ziehen</b>oder oben auf „Videos hinzufügen“ klicken. Mehrere gehen auf einmal. Alles bleibt lokal im Browser.</div>
 </div>
 
 <div id="bar">
   <button id="play" disabled>Abspielen</button>
   <button id="split" disabled title="S">Teilen</button>
   <button id="del" disabled title="Entf">Löschen</button>
+  <button id="left" disabled>Nach vorn</button>
+  <button id="right" disabled>Nach hinten</button>
   <button id="mute" disabled title="M">Ton aus</button>
   <button id="undo" disabled title="Strg+Z">Rückgängig</button>
   <span class="sp"></span>
@@ -62,31 +65,32 @@ video{max-width:100%;max-height:100%;background:#000;border-radius:8px}
 </div>
 
 <div id="tl"><div id="track"></div></div>
-<div id="hint">Leertaste: Abspielen · S: an Abspielposition teilen · Entf: Abschnitt löschen · M: Ton an/aus · ← →: Bild für Bild (Umschalt: 1 s) · Strg+Z: Rückgängig</div>
+<div id="hint">Leertaste: Abspielen · S: an Abspielposition teilen · Entf: Abschnitt löschen · M: Ton an/aus · ← →: Bild für Bild (Umschalt: 1 s) · Strg+Z: Rückgängig · Weitere Videos landen hinten und lassen sich mit „Nach vorn / Nach hinten“ umsortieren.</div>
 <canvas id="cv" hidden></canvas>
 
 <script>
-const $=s=>document.querySelector(s), v=$('#v'), track=$('#track'), tl=$('#tl');
-let segs=[], sel=-1, hist=[], pps=60, ci=0, playing=false, exporting=false, dur=0, fname='video';
-let ac, srcN, gain, mon, dest, rec, chunks=[], ph, ext='webm';
+const $=s=>document.querySelector(s), track=$('#track'), tl=$('#tl'), clips=[]; let v=null;
+let segs=[], sel=-1, hist=[], pps=60, ci=0, playing=false, exporting=false, fname='video';
+let ac, gain, mon, dest, rec, chunks=[], ph, ext='webm';
 
 const out=s=>(s.e-s.s)/s.speed;
 const total=()=>segs.reduce((a,s)=>a+out(s),0);
 const cum=i=>segs.slice(0,i).reduce((a,s)=>a+out(s),0);
 const fmt=t=>Math.floor(t/60)+':'+(t%60).toFixed(1).padStart(4,'0');
-const curOut=()=>segs.length?cum(ci)+(v.currentTime-segs[ci].s)/segs[ci].speed:0;
+const curOut=()=>segs.length&&v?cum(ci)+(v.currentTime-segs[ci].s)/segs[ci].speed:0;
 const push=()=>{hist.push(JSON.stringify(segs));if(hist.length>100)hist.shift()};
 
 function ensureAudio(){
   if(!ac){
-    ac=new AudioContext(); srcN=ac.createMediaElementSource(v);
+    ac=new AudioContext();
     gain=ac.createGain(); mon=ac.createGain(); dest=ac.createMediaStreamDestination();
-    srcN.connect(gain); gain.connect(mon); mon.connect(ac.destination); gain.connect(dest);
+    gain.connect(mon); mon.connect(ac.destination); gain.connect(dest);
   }
+  clips.forEach(c=>{if(!c.node){c.node=ac.createMediaElementSource(c.vid);c.node.connect(gain)}});
   ac.resume();
 }
 function applySeg(){
-  const s=segs[ci]; if(!s)return;
+  const s=segs[ci]; if(!s||!v)return;
   v.playbackRate=s.speed;
   if(gain) gain.gain.value=s.mute?0:s.vol;
   else v.volume=s.mute?0:Math.min(1,s.vol);
@@ -94,7 +98,7 @@ function applySeg(){
 function seekOut(t){
   t=Math.max(0,Math.min(t,total()-0.001));
   let i=0; while(i<segs.length-1&&t>=cum(i)+out(segs[i]))i++;
-  ci=i; v.currentTime=segs[i].s+(t-cum(i))*segs[i].speed; applySeg();
+  go(i,segs[i].s+(t-cum(i))*segs[i].speed);
 }
 function setPlaying(p){playing=p;$('#play').textContent=p?'Pause':'Abspielen'}
 function play(){
@@ -103,17 +107,22 @@ function play(){
   if(ci>=segs.length-1&&v.currentTime>=segs[ci].e-0.05)seekOut(0);
   applySeg(); v.play(); setPlaying(true);
 }
-function stop(){v.pause();setPlaying(false)}
+function stop(){v&&v.pause();setPlaying(false)}
 
 function tick(){
-  if(playing&&segs.length){
+  if(playing&&segs.length&&v){
     const s=segs[ci];
     if(v.currentTime>=s.e-0.03||v.ended){
       if(ci>=segs.length-1){stop(); if(exporting)finishExport();}
-      else{ci++; if(Math.abs(v.currentTime-segs[ci].s)>0.1)v.currentTime=segs[ci].s; applySeg(); render();}
+      else{
+        const pv=segs[ci]; ci++; const nx=segs[ci];
+        if(nx.c!==pv.c||Math.abs(v.currentTime-nx.s)>0.1)go(ci,nx.s);
+        else applySeg();
+        render();
+      }
     }
   }
-  if(exporting)cv.getContext('2d').drawImage(v,0,0,cv.width,cv.height);
+  if(exporting&&v)drawFit($('#cv').getContext('2d'),v,$('#cv').width,$('#cv').height);
   if(segs.length)updatePH();
   requestAnimationFrame(tick);
 }
@@ -132,7 +141,7 @@ function render(){
   for(let t=0;t<=T;t+=step)h+=`<i class="tk" style="left:${t*pps}px">${fmt(t).replace(/\.0$/,'')}</i>`;
   segs.forEach((s,i)=>{
     const w=out(s)*pps;
-    h+=`<div class="seg${i==sel?' sel':''}${s.mute?' mute':''}" style="left:${x}px;width:${Math.max(w-2,2)}px">${s.mute?'Ton aus':'Ton an'}<br>${fmt(out(s))}${s.speed!=1?' · '+s.speed+'×':''}${s.vol!=1&&!s.mute?' · '+Math.round(s.vol*100)+' %':''}</div>`;
+    h+=`<div class="seg${i==sel?' sel':''}${s.mute?' mute':''}" style="--c:hsl(${(s.c*67+180)%360} 45% 36%);left:${x}px;width:${Math.max(w-2,2)}px">${esc(clips[s.c].name)}<br>${s.mute?'Ton aus':'Ton an'} · ${fmt(out(s))}${s.speed!=1?' · '+s.speed+'×':''}${s.vol!=1&&!s.mute?' · '+Math.round(s.vol*100)+' %':''}</div>`;
     x+=w;
   });
   track.innerHTML=h+'<div id="ph"></div>'; ph=$('#ph');
@@ -141,20 +150,47 @@ function render(){
   if(s){$('#sp').value=String(s.speed);$('#vol').value=Math.round(s.vol*100)}
   $('#undo').disabled=!hist.length;
   $('#del').disabled=segs.length<2||sel<0;
+  $('#left').disabled=sel<1; $('#right').disabled=sel<0||sel>=segs.length-1;
   updatePH();
 }
 function enable(){document.querySelectorAll('#bar button,#bar select,#vol,#exp').forEach(e=>e.disabled=false)}
 
-function load(f){
-  if(!f)return;
-  fname=f.name.replace(/\.[^.]+$/,'');
-  stop(); v.src=URL.createObjectURL(f);
-  v.onloadedmetadata=()=>{
-    dur=v.duration; segs=[{s:0,e:dur,mute:false,speed:1,vol:1}]; hist=[]; sel=0; ci=0;
-    $('#drop').hidden=true; v.controls=false;
-    pps=Math.min(200,Math.max(5,(tl.clientWidth-60)/dur)); $('#zoom').value=pps;
-    enable(); render(); applySeg();
-  };
+const esc=t=>t.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+function setClip(){
+  const e=clips[segs[ci].c].vid;
+  if(e===v)return;
+  if(v){v.pause();v.hidden=true}
+  v=e; v.hidden=false; if(playing)v.play();
+}
+function go(i,t){ci=i;setClip();v.currentTime=t;applySeg()}
+function outSize(){const e=clips[segs[0].c].vid;return[e.videoWidth&~1,e.videoHeight&~1]}
+function drawFit(g,e,W,H){
+  g.fillStyle='#000'; g.fillRect(0,0,W,H);
+  const r=Math.min(W/e.videoWidth,H/e.videoHeight), w=e.videoWidth*r, h=e.videoHeight*r;
+  g.drawImage(e,(W-w)/2,(H-h)/2,w,h);
+}
+async function addFiles(files){
+  for(const f of [...files]){
+    if(f.type&&!f.type.startsWith('video/'))continue;
+    const url=URL.createObjectURL(f), e=document.createElement('video');
+    e.playsInline=true; e.preload='auto'; e.hidden=true; e.src=url; $('#stage').appendChild(e);
+    try{await new Promise((ok,no)=>{e.onloadedmetadata=ok;e.onerror=no})}
+    catch(x){e.remove();alert(f.name+' lässt sich in diesem Browser nicht laden.');continue}
+    const first=!segs.length;
+    if(!first)push();
+    clips.push({url,name:f.name.replace(/\.[^.]+$/,''),vid:e});
+    segs.push({c:clips.length-1,s:0,e:e.duration,mute:false,speed:1,vol:1});
+    sel=segs.length-1;
+    if(first){fname=clips[0].name;hist=[];$('#drop').hidden=true;enable();go(0,0)}
+  }
+  if(!segs.length)return;
+  if(ac)ensureAudio();
+  pps=Math.min(400,Math.max(5,(tl.clientWidth-60)/total())); $('#zoom').value=pps;
+  render();
+}
+function move(d){
+  const j=sel+d; if(sel<0||j<0||j>=segs.length)return;
+  push(); [segs[sel],segs[j]]=[segs[j],segs[sel]]; sel=j; go(sel,segs[sel].s); render();
 }
 function split(){
   const s=segs[ci], t=v.currentTime;
@@ -163,14 +199,15 @@ function split(){
 }
 function del(){
   if(segs.length<2||sel<0)return;
-  push(); segs.splice(sel,1); sel=Math.min(sel,segs.length-1); ci=sel;
-  v.currentTime=segs[ci].s; applySeg(); render();
+  push(); segs.splice(sel,1); sel=Math.min(sel,segs.length-1);
+  go(sel,segs[sel].s); render();
 }
 function edit(fn){const s=segs[sel]; if(!s)return; push(); fn(s); if(sel==ci)applySeg(); render()}
 function undo(){
   if(!hist.length)return;
   segs=JSON.parse(hist.pop()); sel=Math.min(sel,segs.length-1); ci=Math.min(ci,segs.length-1);
-  v.currentTime=Math.min(Math.max(v.currentTime,segs[ci].s),segs[ci].e); applySeg(); render();
+  const k=segs[ci], same=clips[k.c].vid===v;
+  go(ci,same?Math.min(Math.max(v.currentTime,k.s),k.e):k.s); render();
 }
 
 /* Export: spielt den Schnitt in Echtzeit ab und nimmt Bild + Ton auf */
@@ -180,7 +217,7 @@ async function exportVid(){
   if(!mt)return alert('Dieser Browser kann nicht aufnehmen. Bitte Chrome, Edge oder Firefox nutzen.');
   ext=mt.includes('mp4')?'mp4':'webm';
   stop(); ensureAudio();
-  const cv=$('#cv'); cv.width=v.videoWidth; cv.height=v.videoHeight;
+  const cv=$('#cv'); const z=outSize(); cv.width=z[0]; cv.height=z[1];
   const stream=cv.captureStream(30);
   dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));
   rec=new MediaRecorder(stream,{mimeType:mt,videoBitsPerSecond:8e6}); chunks=[];
@@ -190,7 +227,8 @@ async function exportVid(){
     a.download=fname+'-geschnitten.'+ext; a.click();
   };
   exporting=true; mon.gain.value=0;
-  await new Promise(r=>{v.addEventListener('seeked',r,{once:true});setTimeout(r,400);seekOut(0)});
+  seekOut(0);
+  await new Promise(r=>{if(!v)return r();v.addEventListener('seeked',r,{once:true});setTimeout(r,400)});
   rec.start(); play();
 }
 function finishExport(){
@@ -198,26 +236,106 @@ function finishExport(){
   setTimeout(()=>rec.stop(),300);
 }
 
+/* Schneller Export: WebCodecs (H.264 + AAC) und mp4-muxer, schneller als Echtzeit */
+const FPS=30, SR=48000; let fx=false, cancel=false;
+const fastOK=()=>window.VideoEncoder&&window.AudioEncoder&&window.Mp4Muxer;
+const seekTo=(e,t)=>new Promise(r=>{if(Math.abs(e.currentTime-t)<1e-3)return r();e.addEventListener('seeked',r,{once:true});e.currentTime=t});
+async function fastExport(){
+  stop(); fx=true; cancel=false;
+  const btn=$('#exp'), cv=$('#cv'), g2=cv.getContext('2d');
+  const [W,H]=outSize(), T=total(), N=Math.floor(T*FPS);
+  cv.width=W; cv.height=H; btn.textContent='Abbrechen (0 %)';
+  let failed=null;
+  try{
+    let vc;
+    for(const c of ['avc1.640034','avc1.4d0034','avc1.42e034']){
+      const k={codec:c,width:W,height:H,bitrate:8e6,framerate:FPS};
+      if((await VideoEncoder.isConfigSupported(k)).supported){vc=k;break}
+    }
+    if(!vc)throw new Error('kein H.264-Encoder');
+    /* Ton: Original dekodieren, Abschnitte mit Tempo/Lautstärke neu zusammensetzen */
+    let rb=null, ak=null;
+    try{
+      const oc=new OfflineAudioContext(2,Math.ceil(T*SR),SR);
+      const bufs={};
+      for(const c of new Set(segs.map(s=>s.c))){try{bufs[c]=await oc.decodeAudioData(await (await fetch(clips[c].url)).arrayBuffer())}catch(e){}}
+      segs.forEach((s,i)=>{
+        if(!bufs[s.c])return;
+        const bs=oc.createBufferSource(), gn=oc.createGain();
+        bs.buffer=bufs[s.c]; bs.playbackRate.value=s.speed; gn.gain.value=s.mute?0:s.vol;
+        bs.connect(gn).connect(oc.destination);
+        bs.start(cum(i),s.s); bs.stop(cum(i)+out(s));
+      });
+      rb=await oc.startRendering();
+      for(const [c,m] of [['mp4a.40.2','aac'],['opus','opus']]){
+        const k={codec:c,sampleRate:SR,numberOfChannels:2,bitrate:128e3};
+        if((await AudioEncoder.isConfigSupported(k)).supported){ak={k,m};break}
+      }
+    }catch(e){rb=null}
+    if(!ak)rb=null;
+    const muxer=new Mp4Muxer.Muxer({target:new Mp4Muxer.ArrayBufferTarget(),fastStart:'in-memory',
+      video:{codec:'avc',width:W,height:H},
+      ...(rb?{audio:{codec:ak.m,numberOfChannels:2,sampleRate:SR}}:{})});
+    let err=null;
+    const ve=new VideoEncoder({output:(c,m)=>muxer.addVideoChunk(c,m),error:e=>err=e});
+    ve.configure(vc);
+    let j=0;
+    for(let i=0;i<N&&!cancel&&!err;i++){
+      const t=i/FPS;
+      while(j<segs.length-1&&t>=cum(j)+out(segs[j]))j++;
+      const vv=clips[segs[j].c].vid;
+      await seekTo(vv,segs[j].s+(t-cum(j))*segs[j].speed);
+      drawFit(g2,vv,W,H);
+      const f=new VideoFrame(cv,{timestamp:Math.round(t*1e6)});
+      ve.encode(f,{keyFrame:i%60==0}); f.close();
+      while(ve.encodeQueueSize>8)await new Promise(r=>setTimeout(r,4));
+      if(i%5==0)btn.textContent='Abbrechen ('+Math.round(i/N*100)+' %)';
+    }
+    if(!cancel){
+      if(rb){
+        const ae=new AudioEncoder({output:(c,m)=>muxer.addAudioChunk(c,m),error:e=>err=e});
+        ae.configure(ak.k);
+        const L=rb.getChannelData(0), R=rb.getChannelData(1);
+        for(let o=0;o<L.length;o+=SR){
+          const m=Math.min(SR,L.length-o), d=new Float32Array(m*2);
+          d.set(L.subarray(o,o+m)); d.set(R.subarray(o,o+m),m);
+          ae.encode(new AudioData({format:'f32-planar',sampleRate:SR,numberOfFrames:m,numberOfChannels:2,timestamp:Math.round(o/SR*1e6),data:d}));
+        }
+        await ae.flush();
+      }
+      await ve.flush();
+      if(err)throw err;
+      muxer.finalize();
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(new Blob([muxer.target.buffer],{type:'video/mp4'}));
+      a.download=fname+'-geschnitten.mp4'; a.click();
+    }
+  }catch(e){failed=e;console.error(e)}
+  fx=false; btn.textContent='Exportieren'; seekOut(0);
+  if(failed){alert('Schneller Export nicht möglich ('+failed.message+'). Es wird der Echtzeit-Export genutzt.');exportVid()}
+}
+
 /* Timeline: klicken und ziehen */
 let down=false;
 const scrub=e=>{const x=e.clientX-track.getBoundingClientRect().left; seekOut(x/pps); sel=ci; render()};
-track.addEventListener('pointerdown',e=>{if(!segs.length||exporting)return;down=true;track.setPointerCapture(e.pointerId);scrub(e)});
+track.addEventListener('pointerdown',e=>{if(!segs.length||exporting||fx)return;down=true;track.setPointerCapture(e.pointerId);scrub(e)});
 track.addEventListener('pointermove',e=>down&&scrub(e));
 track.addEventListener('pointerup',()=>down=false);
 
-$('#file').onchange=e=>load(e.target.files[0]);
+$('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
 $('#play').onclick=()=>playing?stop():play();
 $('#split').onclick=split; $('#del').onclick=del; $('#undo').onclick=undo;
+$('#left').onclick=()=>move(-1); $('#right').onclick=()=>move(1);
 $('#mute').onclick=()=>edit(s=>s.mute=!s.mute);
 $('#sp').onchange=e=>edit(s=>s.speed=+e.target.value);
 $('#vol').onchange=e=>edit(s=>s.vol=e.target.value/100);
 $('#zoom').oninput=e=>{pps=+e.target.value;render()};
-$('#exp').onclick=exportVid;
+$('#exp').onclick=()=>fx?(cancel=true):fastOK()?fastExport():exportVid();
 document.addEventListener('click',e=>{if(e.target.tagName=='BUTTON')e.target.blur()});
 addEventListener('dragover',e=>e.preventDefault());
-addEventListener('drop',e=>{e.preventDefault();load(e.dataTransfer.files[0])});
+addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)});
 addEventListener('keydown',e=>{
-  if(['SELECT','INPUT'].includes(e.target.tagName)||!segs.length||exporting)return;
+  if(['SELECT','INPUT'].includes(e.target.tagName)||!segs.length||exporting||fx)return;
   const k=e.key.toLowerCase();
   if(e.code=='Space'){e.preventDefault();playing?stop():play()}
   else if(k=='s')split();
