@@ -219,7 +219,7 @@ function undo(){
   go(ci,same?Math.min(Math.max(v.currentTime,k.s),k.e):k.s); render();
 }
 
-/* Optimierte Single-Threaded FFmpeg.wasm Export Funktion */
+/* FFmpeg.wasm Export (Über den Service Worker per Blob-URL geladen) */
 function canCopy(){
   const [W,H]=outSize();
   const sameSize=clips.every(c=>c.vid.videoWidth===W&&c.vid.videoHeight===H);
@@ -236,7 +236,7 @@ function buildAtempoFilter(speed){
 
 async function ensureFFmpeg(onProgress) {
   if (ff && ffUtil) return;
-  onProgress('Lade FFmpeg (Single-Thread)…');
+  onProgress('FFmpeg laden…');
 
   const [{ FFmpeg }, { fetchFile }] = await Promise.all([
     import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js'),
@@ -248,19 +248,31 @@ async function ensureFFmpeg(onProgress) {
     if (!ffCancel) onProgress('Export (' + Math.max(0, Math.min(99, Math.round(progress * 100))) + ' %)');
   });
 
-  // Nutzen der Single-Threaded Version, da diese stabiler läuft und weniger strenge Header erfordert
-  const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
+  const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm';
+  const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core-mt@0.12.6/dist/esm';
 
-  await inst.load({
-    coreURL: await (await fetch(`${coreBase}/ffmpeg-core.js`)).text().then(t => URL.createObjectURL(new Blob([t], {type: 'text/javascript'}))),
-    wasmURL: await fetch(`${coreBase}/ffmpeg-core.wasm`).then(r => r.blob()).then(b => URL.createObjectURL(b)),
-  });
+  // Hilfsfunktion, um externe Skripte über den Service Worker abzurufen und als lokale Blob-URL bereitzustellen
+  async function loadBlob(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Fehler beim Laden von: ' + url);
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  }
 
+  const [classWorkerURL, coreURL, wasmURL, workerURL] = await Promise.all([
+    loadBlob(`${ffBase}/worker.js`),
+    loadBlob(`${coreBase}/ffmpeg-core.js`),
+    loadBlob(`${coreBase}/ffmpeg-core.wasm`),
+    loadBlob(`${coreBase}/ffmpeg-core.worker.js`)
+  ]);
+
+  await inst.load({ classWorkerURL, coreURL, wasmURL, workerURL });
   ff = inst;
   ffUtil = fetchFile;
 }
 
 async function ffmpegExport(){
+  if(!window.crossOriginIsolated)throw new Error('Cross-Origin-Isolation fehlt (COI Service Worker prüfen)');
   stop(); ffBusy=true; ffCancel=false;
   const btn=$('#exp'), mode=$('#expMode').value;
   const useCopy=(mode==='copy')||(mode==='auto'&&canCopy());
@@ -340,7 +352,7 @@ async function ffmpegExport(){
 async function exportVid(){
   if(exporting){ rec.onstop=null; rec.stop(); exporting=false; mon.gain.value=1; stop(); $('#exp').textContent='Exportieren'; return; }
   const mt=['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
-  if(!mt)return alert('Dieser Browser kann nicht aufnehmen.');
+  if(!mt)return alert('Dieser Browser kann nicht aufnehmen. Bitte Chrome, Edge oder Firefox nutzen.');
   ext=mt.includes('mp4')?'mp4':'webm';
   stop(); ensureAudio();
   const cv=$('#cv'); const z=outSize(); cv.width=z[0]; cv.height=z[1];
@@ -368,7 +380,7 @@ async function runExport(){
     await ffmpegExport();
   }catch(e){
     console.warn('FFmpeg-Export fehlgeschlagen, Fallback auf Echtzeit:',e);
-    alert('FFmpeg.wasm konnte nicht geladen werden ('+(e?.message||e)+'). Es wird stattdessen der Echtzeit-Export genutzt.');
+    alert('FFmpeg.wasm konnte nicht genutzt werden ('+(e?.message||e)+'). Es wird der Echtzeit-Export genutzt.');
     exportVid();
   }
 }
